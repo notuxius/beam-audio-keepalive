@@ -3,8 +3,9 @@ name: Tests
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -13,14 +14,14 @@ jobs:
   android-tests:
     name: Android build and unit tests
     runs-on: ubuntu-24.04
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Android SDK packages
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
       - name: Build Android resources and compile Java
         run: |
           tools="$ANDROID_HOME/build-tools/36.0.0"

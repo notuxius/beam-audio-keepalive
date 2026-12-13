@@ -11,10 +11,10 @@ jobs:
   verify-apk:
     name: Verify published APK
     runs-on: ubuntu-24.04
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v5
-      - name: Install Android build tools
-        run: sdkmanager 'build-tools;36.0.0'
       - name: Check released version, signing certificate, and license
         env:
           GH_TOKEN: ${{ github.token }}
