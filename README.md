@@ -12,6 +12,8 @@ adb install -r beam-audio-keepalive.apk
 
 Open the app once, enable **Auto Keepalive**, and use **Done** to close settings. The app starts Auto Keepalive after reboot while the setting is enabled. If you deliberately force-stop the app, open it again to let Android resume delivering its boot event.
 
+Auto Keepalive lets the audio output enter standby when the display mode changes or when a Synaptics VMM7100 DisplayPort adapter reconnects, even if the Beam still reports a connected display. The app may briefly pause playback so the Beam can reopen the output before Keepalive starts again.
+
 ## 2D/3D recovery with audio standby
 
 If you only need sound restored after a 2D/3D switch, turn off **Auto Keepalive**, then open **Show troubleshooting → Start 2D/3D audio recovery**. Recovery briefly pauses playback during a mode change so the Beam can reopen the audio output. It relies on the player responding to Android audio focus. The DisplayPort audio output can enter standby between plays, and the standby click may return. Start recovery again after reboot.

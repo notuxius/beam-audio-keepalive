@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-apk:
+    name: Verify published APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Android build tools
+        run: sdkmanager 'build-tools;36.0.0'
+      - name: Check released version, signing certificate, and license
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release="$RUNNER_TEMP/beam-release"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          gh release download "$GITHUB_REF_NAME" --dir "$release" \
+            --pattern 'beam-audio-keepalive.apk' --pattern 'LICENSE.txt'
+          apk="$release/beam-audio-keepalive.apk"
+          version="${GITHUB_REF_NAME#v}"
+          badging=$("$tools/aapt" dump badging "$apk")
+          manifest=$(cat AndroidManifest.xml)
+          version_code=$(sed -n 's/.*android:versionCode="\([0-9][0-9]*\)".*/\1/p' AndroidManifest.xml)
+          [[ "$manifest" == *"android:versionName=\"$version\""* ]]
+          [[ "$badging" == *"name='local.xreal.beamaudiokeepalive' versionCode='$version_code' versionName='$version'"* ]]
+          "$tools/zipalign" -c 4 "$apk"
+          signing=$("$tools/apksigner" verify --print-certs "$apk")
+          echo "$signing"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: fd699f92b400a9c9f41d6c832ce18d5dca84c8c8a4075e2dbf586401b7091530' <<< "$signing"
+          cmp LICENSE "$release/LICENSE.txt"
+          unzip -p "$apk" LICENSE | cmp LICENSE -

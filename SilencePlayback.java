@@ -13,6 +13,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.hardware.display.DisplayManager;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
@@ -36,6 +38,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.List;
+import java.util.Objects;
 
 public final class SilencePlayback extends Service implements DisplayManager.DisplayListener {
     private static final String TAG = "BeamAudioKeepalive";
@@ -63,15 +66,18 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     private AudioManager audio;
     private DisplayManager displays;
     private PowerManager power;
+    private UsbManager usb;
     private AudioFocusRequest focus;
     private boolean automatic;
     private boolean linkConnected;
+    private int displayModeId;
+    private String displayBridge;
     private boolean eligible;
     private boolean focusAttempted;
     private boolean homeResetAttempted;
     private boolean holdingFocus;
     private long focusDeadline;
-    private long pluggedSince = -1;
+    private long linkSettlingSince = -1;
     private long quietSince = -1;
     private long fastPollUntil;
     private boolean linkCheckRunning;
@@ -163,6 +169,7 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         audio = getSystemService(AudioManager.class);
         displays = getSystemService(DisplayManager.class);
         power = getSystemService(PowerManager.class);
+        usb = getSystemService(UsbManager.class);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(mediaAttributes())
                 .setOnAudioFocusChangeListener(change -> {
@@ -199,7 +206,9 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         if (!automatic) return;
         generation++;
         linkConnected = false;
-        pluggedSince = -1;
+        displayModeId = 0;
+        displayBridge = null;
+        linkSettlingSince = -1;
         quietSince = -1;
         updateAutomaticPlayback();
         requestLinkCheck();
@@ -220,28 +229,63 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         reader.post(() -> {
             boolean plugged = GLASSES_PORT_PARTNER.exists();
             boolean connected = plugged && readDpLink();
-            main.post(() -> finishLinkCheck(request, plugged, connected));
+            String bridge = connected ? displayBridgeDeviceName() : null;
+            main.post(() -> finishLinkCheck(request, plugged, connected, bridge));
         });
     }
 
-    private void finishLinkCheck(int request, boolean plugged, boolean connected) {
+    private String displayBridgeDeviceName() {
+        if (usb == null) return null;
+        for (UsbDevice device : usb.getDeviceList().values()) {
+            if (isDisplayBridge(device.getVendorId(), device.getProductId())) return device.getDeviceName();
+        }
+        return null;
+    }
+
+    static boolean isDisplayBridge(int vendorId, int productId) {
+        return vendorId == 0x06cb && productId == 0x7100; // Synaptics VMM7100
+    }
+
+    private void finishLinkCheck(int request, boolean plugged, boolean connected, String bridge) {
         linkCheckRunning = false;
         boolean recheck = linkCheckRequested || request != generation;
         linkCheckRequested = false;
         if (!automatic || !power.isInteractive()) return;
         long now = SystemClock.elapsedRealtime();
         if (request == generation) {
-            if (!plugged) pluggedSince = -1;
-            else if (pluggedSince < 0) pluggedSince = now;
+            Display display = displays.getDisplay(Display.DEFAULT_DISPLAY);
+            int modeId = display == null ? 0 : display.getMode().getModeId();
+            boolean outputChanged = linkConnected && connected
+                    && displayPortOutputChanged(displayModeId, modeId, displayBridge, bridge);
+            linkSettlingSince = linkSettleStart(now, linkSettlingSince, plugged,
+                    (connected && !linkConnected) || outputChanged);
+            if (outputChanged && eligible) {
+                Log.i(TAG, "DisplayPort output changed. Letting audio enter standby.");
+                resetOutput();
+                showStatus("Reopening DisplayPort audio");
+            }
             linkConnected = connected;
+            displayBridge = bridge;
+            if (!connected) displayModeId = 0;
+            else if (modeId != 0) displayModeId = modeId;
             updateAutomaticPlayback();
         }
         boolean recovering = eligible && (track == null || holdingFocus);
-        main.postDelayed(poll, recheck ? 0 : linkPollDelay(now, fastPollUntil, pluggedSince, recovering));
+        main.postDelayed(poll, recheck ? 0 : linkPollDelay(now, fastPollUntil, linkSettlingSince, recovering));
     }
 
-    static long linkPollDelay(long now, long fastUntil, long pluggedSince, boolean recovering) {
-        boolean attaching = pluggedSince >= 0 && now - pluggedSince < ATTACH_SETTLE_MS;
+    static boolean displayPortOutputChanged(int previousMode, int mode, String previousBridge, String bridge) {
+        // A bridge can get a new USB address while Android still reports the same display mode.
+        return (previousMode != 0 && mode != 0 && previousMode != mode) || !Objects.equals(previousBridge, bridge);
+    }
+
+    static long linkSettleStart(long now, long previous, boolean plugged, boolean linkChanged) {
+        if (!plugged) return -1;
+        return previous < 0 || linkChanged ? now : previous;
+    }
+
+    static long linkPollDelay(long now, long fastUntil, long linkSettlingSince, boolean recovering) {
+        boolean attaching = linkSettlingSince >= 0 && now - linkSettlingSince < ATTACH_SETTLE_MS;
         return now < fastUntil || attaching || recovering ? POLL_MS : STABLE_POLL_MS;
     }
 
@@ -287,13 +331,9 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         if (!usingDpOutput()) {
             if (eligible) {
                 Log.i(TAG, "DP audio unavailable");
-                focusAttempted = false;
-                homeResetAttempted = false;
+                resetOutput();
             }
             eligible = false;
-            if (track != null) quietSince = -1;
-            releaseTrack();
-            releaseFocus();
             if (power.isInteractive()) observeIdleOutput(now);
             showStatus("Waiting for DisplayPort audio");
             return;
@@ -309,7 +349,7 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
             return;
         }
         boolean idle = observeIdleOutput(now);
-        if (now - pluggedSince < ATTACH_SETTLE_MS) return;
+        if (now - linkSettlingSince < ATTACH_SETTLE_MS) return;
         if (!idle) {
             if (reopenHomeOutput(now)) {
                 if (usingDpOutput() && startTrack()) {
@@ -396,6 +436,14 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         return true;
     }
 
+    private void resetOutput() {
+        focusAttempted = false;
+        homeResetAttempted = false;
+        quietSince = -1;
+        releaseTrack();
+        releaseFocus();
+    }
+
     private void stopAutomatic() {
         if (!automatic) return;
         automatic = false;
@@ -407,12 +455,10 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         readerThread.quitSafely();
         eligible = false;
         linkConnected = false;
-        focusAttempted = false;
-        homeResetAttempted = false;
-        pluggedSince = -1;
-        quietSince = -1;
-        releaseFocus();
-        releaseTrack();
+        displayModeId = 0;
+        displayBridge = null;
+        linkSettlingSince = -1;
+        resetOutput();
     }
 
     private boolean startTrack() {
